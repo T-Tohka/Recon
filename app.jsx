@@ -67,6 +67,10 @@ function App() {
     };
   }, []);
   const flash = (msg) => {setToast(msg);setMenu(null);clearTimeout(window.__rt);window.__rt = setTimeout(() => setToast(null), 2600);};
+  const signOut = async () => {
+    try { await window.reconAuth.signOut(); } catch (e) { console.error('[auth] signOut failed', e); }
+    location.reload();
+  };
 
   // ---- global search ----
   const [query, setQuery] = React.useState('');
@@ -223,6 +227,13 @@ function App() {
             <div className="who">{R.getSettings().estimator}</div>
             <div className="role">Body Shop · Estimator</div>
           </div>
+          <button
+            type="button"
+            title="Sign out"
+            onClick={signOut}
+            style={{ marginLeft: 'auto', display: 'grid', placeItems: 'center', width: 30, height: 30, flex: '0 0 30px', border: 0, borderRadius: 8, background: 'transparent', color: '#6B7280', cursor: 'pointer' }}>
+            <Icon name="lock" size={16} />
+          </button>
         </div>
       </aside>
 
@@ -339,4 +350,76 @@ function App() {
 
 }
 
-ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+/* ============ Auth gate ============
+ * Wraps the app: check for a Supabase session, show a login screen when there
+ * isn't one, and hydrate the store exactly once before rendering the app.
+ */
+function LoginScreen({ onSignedIn }) {
+  const [email, setEmail] = React.useState('');
+  const [pw, setPw] = React.useState('');
+  const [err, setErr] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const submit = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    setErr(''); setBusy(true);
+    try {
+      const { error } = await window.reconAuth.signIn(email.trim(), pw);
+      if (error) { setErr(error.message || 'Sign in failed'); setBusy(false); return; }
+      onSignedIn();
+    } catch (ex) {
+      setErr((ex && ex.message) || 'Sign in failed'); setBusy(false);
+    }
+  };
+  return (
+    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: 'var(--chrome)', padding: 24 }}>
+      <form onSubmit={submit} style={{ width: 340, maxWidth: '100%', background: 'var(--surface)', borderRadius: 14, padding: '26px 24px 24px', boxShadow: '0 24px 60px rgba(0,0,0,.4)' }}>
+        <div className="brand" style={{ padding: 0, marginBottom: 20 }}>
+          <div className="brand-mark"><Icon name="target" size={18} sw={2} /></div>
+          <div>
+            <div className="brand-name" style={{ color: 'var(--ink)' }}>RECON</div>
+            <div className="brand-sub">ESTIMATOR OS</div>
+          </div>
+        </div>
+        <div className="field">
+          <label className="field-label">Email</label>
+          <input className="inp" type="email" autoComplete="username" value={email}
+            onChange={(e) => setEmail(e.target.value)} placeholder="you@shop.com" autoFocus />
+        </div>
+        <div className="field">
+          <label className="field-label">Password</label>
+          <input className="inp" type="password" autoComplete="current-password" value={pw}
+            onChange={(e) => setPw(e.target.value)} placeholder="••••••••" />
+        </div>
+        {err && <div style={{ fontSize: 12.5, color: 'var(--loss)', margin: '2px 0 12px' }}>{err}</div>}
+        <button className="btn-primary" type="submit" disabled={busy} style={{ width: '100%', marginTop: 4 }}>
+          {busy ? 'Signing in…' : 'Sign in'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function Root() {
+  const [phase, setPhase] = React.useState('checking'); // 'checking' | 'login' | 'app'
+  React.useEffect(() => {
+    let alive = true;
+    window.reconAuth.getSession()
+      .then(({ data }) => {
+        if (!alive) return;
+        if (data && data.session) { window.reconHydrate(); setPhase('app'); }
+        else setPhase('login');
+      })
+      .catch((e) => { console.error('[auth] getSession failed', e); if (alive) setPhase('login'); });
+    return () => { alive = false; };
+  }, []);
+  if (phase === 'checking') {
+    return <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: 'var(--chrome)' }}><div className="est-spinner" /></div>;
+  }
+  if (phase === 'login') {
+    return <LoginScreen onSignedIn={() => { window.reconHydrate(); setPhase('app'); }} />;
+  }
+  return <App />;
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<Root />);
