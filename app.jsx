@@ -1,29 +1,57 @@
 /* ============ RECON — App shell ============ */
 
+const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
+  "boardLayout": "grid",
+  "boardColumns": 4,
+  "compactCards": false,
+  "cpPlacement": "both"
+}/*EDITMODE-END*/;
+
 function App() {
   const R = window.RECON;
+  const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
+  React.useEffect(() => {
+    if (R.refinishRateMigrated) {
+      const rate = R.getSettings().rateRefinish;
+      setTimeout(() => reconToast('Refinish labor now bills at $' + rate + '/hr — review it in Settings'), 400);
+    }
+  }, []);
+  React.useEffect(() => {
+    const el = document.documentElement;
+    el.setAttribute('data-board', t.boardLayout);
+    el.setAttribute('data-cards', t.compactCards ? 'compact' : 'regular');
+    el.style.setProperty('--board-cols', t.boardColumns);
+    el.setAttribute('data-cp', t.cpPlacement);
+  }, [t.boardLayout, t.boardColumns, t.compactCards, t.cpPlacement]);
   const [view, setView] = React.useState(() => localStorage.getItem('recon-view') || 'dashboard');
   const go = (v) => {setView(v);localStorage.setItem('recon-view', v);const sc = document.querySelector('.scroll');if (sc) sc.scrollTop = 0;};
+  const [navOpen, setNavOpen] = React.useState(false);
+  const goNav = (v) => { go(v); setNavOpen(false); };
 
   const unread = R.emails.filter((e) => e.unread).length;
-  const needAction = R.jobs.filter((j) => j.priority).length;
 
   const [menu, setMenu] = React.useState(null); // 'add' | 'bell' | null
   const [toast, setToast] = React.useState(null);
   const [action, setAction] = React.useState(null);
   const [job, setJob] = React.useState(null);
   const [estimate, setEstimate] = React.useState(null);
+  const [importId, setImportId] = React.useState(null);
+  const [closedRO, setClosedRO] = React.useState(null);
   const [, setVersion] = React.useState(0);
   React.useEffect(() => {
     const onAction = (e) => { setMenu(null); setAction(e.detail); };
     const onJob = (e) => { setMenu(null); setJob(e.detail); };
     const onEst = (e) => { setMenu(null); setEstimate(e.detail); };
-    const onToast = (e) => { setToast(e.detail); clearTimeout(window.__rt); window.__rt = setTimeout(() => setToast(null), 2600); };
+    const onImport = (e) => { setMenu(null); setImportId(e.detail); };
+    const onClosed = (e) => { setMenu(null); setClosedRO(e.detail); };
+    const onToast = (e) => { const d = e.detail; setToast(d); clearTimeout(window.__rt); window.__rt = setTimeout(() => setToast(null), (d && d.action) ? 6000 : 2600); };
     const onNav = (e) => { go(e.detail); };
     const onData = () => setVersion(v => v + 1);
     window.addEventListener('recon:action', onAction);
     window.addEventListener('recon:job', onJob);
     window.addEventListener('recon:estimate', onEst);
+    window.addEventListener('recon:import', onImport);
+    window.addEventListener('recon:closed-ro', onClosed);
     window.addEventListener('recon:toast', onToast);
     window.addEventListener('recon:nav', onNav);
     window.addEventListener('recon:data', onData);
@@ -31,6 +59,8 @@ function App() {
       window.removeEventListener('recon:action', onAction);
       window.removeEventListener('recon:job', onJob);
       window.removeEventListener('recon:estimate', onEst);
+      window.removeEventListener('recon:import', onImport);
+      window.removeEventListener('recon:closed-ro', onClosed);
       window.removeEventListener('recon:toast', onToast);
       window.removeEventListener('recon:nav', onNav);
       window.removeEventListener('recon:data', onData);
@@ -41,19 +71,26 @@ function App() {
   // ---- global search ----
   const [query, setQuery] = React.useState('');
   const q = query.trim().toLowerCase();
+  const [sel, setSel] = React.useState(0);
+  React.useEffect(() => { setSel(0); }, [q]);
   const results = [];
   if (q) {
     R.jobs.forEach(j => {
-      if ([j.ro, j.veh, j.cust, j.carrier, j.color].join(' ').toLowerCase().includes(q))
-        results.push({ type: 'Repair order', icon: 'pipeline', primary: j.veh, secondary: `${j.ro} · ${j.cust} · ${stageById(j.stage).name}`, amt: usd(j.amt), go: 'pipeline' });
+      if ([j.ro, j.roNum, j.veh, j.cust, j.carrier, j.color, j.vin, j.claim].join(' ').toLowerCase().includes(q))
+        results.push({ type: 'Repair order', icon: 'pipeline', primary: j.veh, secondary: `${j.roNum || 'No RO #'} · ${j.cust} · ${stageById(j.stage).name}`, amt: usd(j.amt), open: () => openJob(j) });
     });
     R.customers.forEach(c => {
-      if ([c.name, c.veh, c.ro].join(' ').toLowerCase().includes(q))
-        results.push({ type: 'Customer', icon: 'users', primary: c.name, secondary: `${c.veh} · ${c.status}`, go: 'customers' });
+      const vehs = (Array.isArray(c.vehicles) && c.vehicles.length) ? c.vehicles : [c.vehicle || {}];
+      const hay = [c.name, c.veh, c.ro, c.phone, c.email].concat(vehs.flatMap(v => [v.vin, v.plate, v.label]));
+      if (hay.join(' ').toLowerCase().includes(q))
+        results.push({ type: 'Customer', icon: 'users', primary: c.name, secondary: `${c.veh} · ${c.status}`, open: () => openCustomer(c) });
     });
-    R.profitFinder.forEach(e => {
-      if ([e.ro, e.veh, e.cust].join(' ').toLowerCase().includes(q))
-        results.push({ type: 'Estimate', icon: 'target', primary: e.veh, secondary: `${e.ro} · ${e.flags.length} profit flags`, amt: '+' + usd(e.flags.reduce((a, f) => a + f.amt, 0)), go: 'profit' });
+    R.getFindings().forEach(e => {
+      if (e.recoverable > 0 && [e.ro, e.veh, e.cust].join(' ').toLowerCase().includes(q)) {
+        const pj = R.jobs.find(x => x.ro === e.ro);
+        const rs = pj ? (pj.roNum || 'No RO #') : (e.roShow || 'No RO #');
+        results.push({ type: 'Estimate', icon: 'target', primary: e.veh, secondary: `${rs} · ${e.openCount} profit flag${e.openCount > 1 ? 's' : ''}`, amt: '+' + usd(e.recoverable), open: () => { if (pj && window.openEstimate) window.openEstimate(pj); else go('profit'); } });
+      }
     });
     R.emails.forEach(e => {
       if ([e.from, e.subj, e.ro || ''].join(' ').toLowerCase().includes(q))
@@ -61,38 +98,78 @@ function App() {
     });
   }
   const shown = results.slice(0, 8);
-  const pickResult = (r) => { setQuery(''); go(r.go); flash(`${r.type}: ${r.primary}`); };
+  const selIdx = Math.min(sel, Math.max(0, shown.length - 1));
+  const pickResult = (r) => { if (!r) return; setQuery(''); setSel(0); if (r.open) r.open(); else if (r.go) go(r.go); };
 
   const addItems = [
   { icon: 'estimate', label: 'New estimate', sub: 'Start a damage estimate', kind: 'new-estimate' },
-  { icon: 'pipeline', label: 'New repair order', sub: 'Convert an approved estimate', kind: 'new-ro' },
+  { icon: 'invoice', label: 'Upload estimate', sub: 'Import EMS / PDF / CSV & validate', kind: 'upload-estimate' },
+  { icon: 'pipeline', label: 'New repair order', sub: 'Open an RO from an existing estimate', kind: 'new-ro' },
   { icon: 'users', label: 'Add customer', sub: 'Create a customer record', kind: 'add-customer' },
   { icon: 'message', label: 'Log call / message', sub: 'Record customer contact', kind: 'log' }];
 
 
+  // Notifications — derived entirely from live shop signals (no demo data).
+  // Resubmit queue, stale jobs, Ready-for-pickup jobs, and live Profit Finder recoverable.
+  const shortVeh = (v) => String(v || '').replace(/^\d{4}\s/, '');
+  const lastName = (n) => String(n || '').split(' ').slice(-1)[0];
   const notes = [
-  { icon: 'alert', cls: 'loss', title: 'Supplement unapproved — Accord (Webb)', meta: 'State Farm · 4 days', go: 'profit' },
-  { icon: 'box', cls: 'warn', title: 'Parts not ordered — CR-V (Diaz)', meta: 'USAA · stalled 5 days', go: 'pipeline' },
-  { icon: 'phone', cls: 'teal', title: 'Ready for pickup — Tacoma (Ortiz)', meta: 'Customer asking ETA', go: 'customers' },
-  { icon: 'trend', cls: 'teal', title: '$2,027 recoverable across 4 estimates', meta: 'Profit Finder', go: 'profit' }];
+    ...(R.getResubmits ? R.getResubmits() : []).map((r) => (r.first ? {
+      icon: 'invoice', cls: 'warn',
+      title: `Submit estimate to ${r.carrier} — ${shortVeh(r.veh)}`,
+      meta: `Estimate ready · ${usd(r.total)} · not yet sent`,
+      go: 'pipeline',
+    } : {
+      icon: 'invoice', cls: 'loss',
+      title: `Resubmit to ${r.carrier} — ${shortVeh(r.veh)}`,
+      meta: `Estimate changed ${r.delta >= 0 ? '+' : ''}${usd(r.delta)} · submit ${r.delta >= 0 ? 'supplement' : 'revision'}`,
+      go: 'pipeline',
+    })),
+    ...(R.getStaleJobs ? R.getStaleJobs() : []).map((j) => {
+      const st = R.STAGES.find((s) => s.id === j.stage);
+      return {
+        icon: 'clock', cls: 'warn',
+        title: `No updates in ${j.idle} days — ${shortVeh(j.veh)} (${lastName(j.cust)})`,
+        meta: `${st ? st.name : j.stage} · idle ${j.idle} days`,
+        go: 'pipeline',
+      };
+    }),
+    ...R.jobs.filter((j) => j.stage === 'ready').map((j) => ({
+      icon: 'phone', cls: 'teal',
+      title: `Ready for pickup — ${shortVeh(j.veh)} (${lastName(j.cust)})`,
+      meta: 'Awaiting customer pickup',
+      go: 'pipeline',
+    })),
+    ...((() => {
+      const flagged = R.getFindings().filter(e => e.recoverable > 0);
+      const rec = flagged.reduce((a, e) => a + e.recoverable, 0);
+      const n = flagged.length;
+      return rec > 0 && n
+        ? [{ icon: 'trend', cls: 'loss', title: `${usd(rec)} recoverable across ${n} estimate${n > 1 ? 's' : ''}`, meta: 'Profit Finder', go: 'profit' }]
+        : [];
+    })()),
+  ];
+  const needAction = notes.length;
 
 
   const nav = [
   { id: 'dashboard', name: 'Dashboard', icon: 'grid' },
   { id: 'pipeline', name: 'Pipeline', icon: 'pipeline', count: R.jobs.length },
-  { id: 'profit', name: 'Profit Finder', icon: 'target', badge: true },
+  ...(t.cpPlacement !== 'dashboard' ? [{ id: 'cptracker', name: 'CP Tracker', icon: 'invoice', count: window.RECON_CP ? window.RECON_CP.openCount() : null }] : []),
+  { id: 'profit', name: 'Profit Finder', icon: 'target', badge: R.getFindings().some(e => e.recoverable > 0) },
   { id: 'inbox', name: 'Inbox', icon: 'mail', count: unread },
   { id: 'customers', name: 'Customers', icon: 'users', count: R.customers.length }];
 
 
   const titles = {
-    dashboard: 'Dashboard', pipeline: 'Pipeline', profit: 'Profit Finder', inbox: 'Inbox', customers: 'Customers',
+    dashboard: 'Dashboard', pipeline: 'Pipeline', cptracker: 'Customer Pay Tracker', profit: 'Profit Finder', inbox: 'Inbox', customers: 'Customers',
     sales: 'Sales', grossprofit: 'Gross Profit', settings: 'Settings'
   };
 
   const Body = {
     dashboard: <Dashboard go={go} />,
     pipeline: <PipelineView />,
+    cptracker: <CPTrackerView />,
     profit: <ProfitFinder />,
     inbox: <InboxView />,
     customers: <CustomersView />,
@@ -101,11 +178,12 @@ function App() {
     settings: <SettingsView />
   }[view];
 
-  const today = new Date(2026, 5, 8);
+  const today = new Date();
   const dateStr = today.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
 
   return (
-    <div className="app">
+    <div className={'app' + (navOpen ? ' nav-open' : '')}>
+      <div className="nav-scrim" onClick={() => setNavOpen(false)} />
       {/* SIDEBAR */}
       <aside className="sidebar">
         <div className="brand">
@@ -118,26 +196,26 @@ function App() {
         <nav className="nav">
           <div className="nav-group-label">Workspace</div>
           {nav.map((n) =>
-          <div key={n.id} className={'nav-item' + (view === n.id ? ' active' : '')} onClick={() => go(n.id)}>
+          <button type="button" key={n.id} className={'nav-item' + (view === n.id ? ' active' : '')} onClick={() => goNav(n.id)}>
               <Icon name={n.icon} size={17} />
               <span>{n.name}</span>
               {n.count != null && <span className="nav-count tnum">{n.count}</span>}
               {n.badge && <span className="badge-dot" />}
-            </div>
+            </button>
           )}
           <div className="nav-group-label">Today</div>
-          <div className={'nav-item' + (view === 'sales' ? ' active' : '')} onClick={() => go('sales')}>
+          <button type="button" className={'nav-item' + (view === 'sales' ? ' active' : '')} onClick={() => goNav('sales')}>
             <Icon name="trend" size={17} /><span>Sales</span>
-            <span className="nav-count mono">{usd(R.today.sales)}</span>
-          </div>
-          <div className={'nav-item' + (view === 'grossprofit' ? ' active' : '')} onClick={() => go('grossprofit')}>
+            <span className="nav-metric mono">{usd(R.today.sales)}</span>
+          </button>
+          <button type="button" className={'nav-item' + (view === 'grossprofit' ? ' active' : '')} onClick={() => goNav('grossprofit')}>
             <Icon name="check" size={17} /><span>Gross profit</span>
-            <span className="nav-count mono">{usd(R.today.gp)}</span>
-          </div>
+            <span className="nav-metric mono">{usd(R.today.gp)}</span>
+          </button>
           <div className="nav-group-label">Shop</div>
-          <div className={'nav-item' + (view === 'settings' ? ' active' : '')} onClick={() => go('settings')}>
+          <button type="button" className={'nav-item' + (view === 'settings' ? ' active' : '')} onClick={() => goNav('settings')}>
             <Icon name="settings" size={17} /><span>Settings</span>
-          </div>
+          </button>
         </nav>
         <div className="sidebar-foot">
           <div className="avatar">{(R.getSettings().estimator || 'FL').split(' ').map(w => w[0]).slice(0,2).join('').toUpperCase()}</div>
@@ -150,6 +228,7 @@ function App() {
 
       {/* MAIN */}
       <div className="main">
+        <MobileTopbar title={titles[view]} onMenu={() => setNavOpen(true)} />
         <header className="topbar">
           <h1>{titles[view]}</h1>
           <span className="date">{dateStr}</span>
@@ -159,7 +238,12 @@ function App() {
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter' && shown.length) pickResult(shown[0]); if (e.key === 'Escape') setQuery(''); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') { e.preventDefault(); setSel(s => Math.min(s + 1, shown.length - 1)); }
+                  else if (e.key === 'ArrowUp') { e.preventDefault(); setSel(s => Math.max(s - 1, 0)); }
+                  else if (e.key === 'Enter') { if (shown.length) pickResult(shown[selIdx]); }
+                  else if (e.key === 'Escape') { setQuery(''); }
+                }}
                 placeholder="Search RO, customer, VIN…" />
               {query && <button className="search-clear" onClick={() => setQuery('')} title="Clear">×</button>}
             </div>
@@ -170,7 +254,7 @@ function App() {
                 {shown.length ?
                 <React.Fragment>
                   {shown.map((r, i) =>
-                  <div key={i} className="sr-item" onClick={() => pickResult(r)}>
+                  <div key={i} className={'sr-item' + (i === selIdx ? ' is-sel' : '')} onMouseEnter={() => setSel(i)} onClick={() => pickResult(r)}>
                     <div className="sr-ic"><Icon name={r.icon} size={15} /></div>
                     <div className="sr-body">
                       <div className="sr-primary">{r.primary}</div>
@@ -209,7 +293,12 @@ function App() {
           {menu === 'bell' &&
           <div className="pop pop-bell">
               <div className="pop-head">Notifications<span className="pop-count">{notes.length}</span></div>
-              {notes.map((nt, i) =>
+              {notes.length === 0 ?
+            <div className="pop-empty">
+                  <Icon name="check" size={18} />
+                  <div>You're all caught up — no open action items.</div>
+                </div> :
+            notes.map((nt, i) =>
             <div key={i} className="pop-item" onClick={() => {go(nt.go);setMenu(null);}}>
                   <div className={'atn-ic ' + nt.cls} style={{ width: 30, height: 30, flex: '0 0 30px' }}><Icon name={nt.icon} size={15} /></div>
                   <div className="pop-body">
@@ -218,16 +307,34 @@ function App() {
                   </div>
                 </div>
             )}
-              <div className="pop-foot" onClick={() => {go('dashboard');setMenu(null);}}>View all on dashboard →</div>
+              {notes.length > 0 && <div className="pop-foot" onClick={() => {go('dashboard');setMenu(null);}}>View all on dashboard →</div>}
             </div>
           }
         </header>
         <div className="scroll" style={{ color: "rgb(0, 0, 0)" }}>{Body}</div>
       </div>
-      {toast && <div className="toast"><Icon name="check" size={15} />{toast}</div>}
+      <MobileTabbar current={view} go={goNav} onAdd={() => openAction({ kind: 'new-estimate' })} unread={unread} needAction={needAction} />
+      {toast && <div className="toast"><Icon name="check" size={15} /><span>{typeof toast === 'string' ? toast : toast.msg}</span>{toast.action && <button className="toast-undo" onClick={() => { clearTimeout(window.__rt); setToast(null); toast.action.onClick(); }}>{toast.action.label}</button>}</div>}
+      <TweaksPanel title="Tweaks">
+        <TweakSection label="Pipeline board" />
+        <TweakRadio label="Layout" value={t.boardLayout}
+          options={[{ value: 'row', label: 'Single row' }, { value: 'grid', label: 'Grid' }]}
+          onChange={(v) => setTweak('boardLayout', v)} />
+        {t.boardLayout === 'grid' &&
+          <TweakSlider label="Columns" value={t.boardColumns} min={2} max={5} step={1}
+            onChange={(v) => setTweak('boardColumns', v)} />}
+        <TweakToggle label="Compact cards" value={t.compactCards}
+          onChange={(v) => setTweak('compactCards', v)} />
+        <TweakSection label="CP Tracker" />
+        <TweakRadio label="Placement" value={t.cpPlacement}
+          options={[{ value: 'sidebar', label: 'Sidebar' }, { value: 'dashboard', label: 'Dashboard' }, { value: 'both', label: 'Both' }]}
+          onChange={(v) => setTweak('cpPlacement', v)} />
+      </TweaksPanel>
       <ActionModal action={action} onClose={() => setAction(null)} flash={flash} go={go} />
       <JobDrawer job={job} onClose={() => setJob(null)} />
       {estimate && <EstimateSheet job={estimate} onClose={() => setEstimate(null)} />}
+      {importId && <ImportPreviewSheet id={importId} onClose={() => setImportId(null)} />}
+      <ClosedRODrawer rec={closedRO} onClose={() => setClosedRO(null)} />
     </div>);
 
 }
