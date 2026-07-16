@@ -19,6 +19,7 @@
   }
 
   const TABLE = 'repair_orders';
+  const CUST_TABLE = 'customers';
   window.sb = window.supabase.createClient(window.RECON_SUPABASE.url, window.RECON_SUPABASE.anonKey);
 
   /* ---- column mapping: RECON job <-> repair_orders row ---- */
@@ -66,9 +67,30 @@
       .catch((e) => console.error('[sync] ' + label + ' threw', e));
   }
 
+  /* ---- column mapping: RECON customer <-> customers row (document model) ---- */
+
+  // The whole customer object — including vehicles[], comms[], timeline[], tags[],
+  // activeVehicleId, etc. — is stored as a single JSONB document keyed by client_id.
+  function customerToRow(c) { return { client_id: c._id, name: c.name, data: c }; }
+  function rowToCustomer(row) { return row.data; }
+
+  // Persist a customer's current in-memory document.
+  //  - upsertCustomerDoc: insert-or-replace by client_id (row may not exist yet:
+  //    brand-new or ingestion-created customers).
+  //  - updateCustomerDoc: UPDATE an existing row's name + data (looks the customer
+  //    up by id in the live store so we always write its current state).
+  function upsertCustomerDoc(c, label) {
+    push(label, () => window.sb.from(CUST_TABLE).upsert(customerToRow(c), { onConflict: 'client_id' }));
+  }
+  function updateCustomerDoc(id, label) {
+    const c = R.customers.find((x) => x._id === id);
+    if (c) push(label, () => window.sb.from(CUST_TABLE).update({ name: c.name, data: c }).eq('client_id', id));
+  }
+
   /* ---- hydration: pull open ROs into the in-memory store ---- */
 
   window.reconHydrate = async function () {
+    // repair orders — open ROs only; DB authoritative.
     try {
       const { data, error } = await window.sb.from(TABLE).select('*').eq('is_closed', false);
       if (error) throw error;
@@ -76,10 +98,26 @@
       // reference to window.RECON.jobs stays valid.
       R.jobs.splice(0, R.jobs.length);
       (data || []).forEach((row) => R.jobs.push(rowToJob(row)));
-      window.dispatchEvent(new CustomEvent('recon:data'));
     } catch (e) {
-      console.error('[sync] hydrate failed', e);
+      console.error('[sync] hydrate jobs failed', e);
     }
+    // customers — full documents; DB authoritative.
+    try {
+      const { data, error } = await window.sb.from(CUST_TABLE).select('*');
+      if (error) throw error;
+      R.customers.splice(0, R.customers.length);
+      (data || []).forEach((row) => { const c = rowToCustomer(row); if (c) R.customers.push(c); });
+      // The DB is now the source of truth for customers; drop the old browser-local
+      // customer layer so it can't override or drift from the database on later loads.
+      try {
+        localStorage.removeItem('recon-newcust');
+        localStorage.removeItem('recon-custedit');
+        localStorage.removeItem('recon-delcust');
+      } catch (e) {}
+    } catch (e) {
+      console.error('[sync] hydrate customers failed', e);
+    }
+    window.dispatchEvent(new CustomEvent('recon:data'));
   };
 
   /* ---- write-through wrappers (original runs first, then the DB call) ---- */
@@ -155,6 +193,12 @@
     if (!alreadyOpen && res && res.jobRo) {
       const job = R.jobs.find((j) => j.ro === res.jobRo);
       if (job) push('queueIngest insert', () => window.sb.from(TABLE).insert(jobToRow(job)));
+      // Ingestion also creates/links the owning customer via the module-internal
+      // addCustomer + linkVehicleToCustomer (both bypass the customer wrappers below),
+      // so persist that customer document here too — otherwise it lives only in local
+      // storage and gets wiped when the DB-authoritative hydrate runs on the next load.
+      const cust = R.customerOfRo(res.jobRo);
+      if (cust && cust._id) upsertCustomerDoc(cust, 'queueIngest customer upsert');
     }
     return res;
   };
@@ -174,6 +218,46 @@
     }
     return ret;
   };
+
+  /* ---- customer write-through (document model, table `customers`) ---- */
+
+  const _addCustomer = R.addCustomer;
+  R.addCustomer = function (data) {
+    const c = _addCustomer.call(R, data);
+    if (c && c._id) upsertCustomerDoc(c, 'addCustomer upsert');
+    return c;
+  };
+
+  const _updateCustomer = R.updateCustomer;
+  R.updateCustomer = function (id, patch) {
+    const c = _updateCustomer.call(R, id, patch);
+    if (c) push('updateCustomer update', () => window.sb.from(CUST_TABLE).update({ name: c.name, data: c }).eq('client_id', id));
+    return c;
+  };
+
+  const _deleteCustomer = R.deleteCustomer;
+  R.deleteCustomer = function (id) {
+    const ok = _deleteCustomer.call(R, id);
+    if (ok) push('deleteCustomer delete', () => window.sb.from(CUST_TABLE).delete().eq('client_id', id));
+    return ok;
+  };
+
+  // addComm, archiveCustomer, unarchiveCustomer and every vehicle mutator change the
+  // customer through the module-INTERNAL updateCustomer, which never reaches the
+  // window.RECON.updateCustomer wrapper above (the same closure-bypass as jobs'
+  // advanceJob/queueIngest). So "they route through updateCustomer, therefore they
+  // persist for free" does NOT hold under this architecture — each needs its own
+  // write-through. They all take the customer id as their first argument, so a single
+  // generic wrapper covers them: run the original, then UPDATE the resulting document.
+  ['addComm', 'archiveCustomer', 'unarchiveCustomer', 'addVehicle', 'selectVehicle', 'updateVehicle', 'removeVehicle'].forEach((name) => {
+    const orig = R[name];
+    if (typeof orig !== 'function') return;
+    R[name] = function (id) {
+      const ret = orig.apply(R, arguments);
+      updateCustomerDoc(id, name + ' -> customer update');
+      return ret;
+    };
+  });
 
   /* ---- auth surface used by the app's login gate ---- */
 
