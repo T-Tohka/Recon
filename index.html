@@ -20,6 +20,10 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script>if (window.pdfjsLib) { pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }</script>
 
+  <!-- Supabase client (UMD) + connection config; must load before the data layer -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+
   <!-- data layer (plain script; defines window.RECON) -->
   <script src="data.jsx"></script>
 
@@ -39,6 +43,8 @@
   <script type="text/babel" src="cp-tracker.jsx"></script>
   <script type="text/babel" src="settings.jsx"></script>
   <script type="text/babel" src="actions.jsx"></script>
+  <!-- Supabase write-through + hydration layer; runs after window.RECON exists, before the app -->
+  <script type="text/babel" src="sync.js"></script>
   <script type="text/babel" src="app.jsx"></script>
 </body>
 </html>
